@@ -10,6 +10,8 @@ import {
   claimNextJob,
   completeJob,
   failJob,
+  deferJob,
+  RetryLaterError,
   recoverStaleJobs,
   type ClaimedJob,
   type JsonValue,
@@ -71,7 +73,13 @@ export async function drainDueJobs(
       completeJob(database, job.id, now());
       report.completed += 1;
     } catch (error) {
-      const disposition = failJob(database, job.id, error, now());
+      let disposition: 'pending' | 'dead';
+      if (error instanceof RetryLaterError) {
+        deferJob(database, job.id, error, now());
+        disposition = 'pending';
+      } else {
+        disposition = failJob(database, job.id, error, now());
+      }
       report.failed += 1;
       if (disposition === 'dead') report.dead += 1;
     }

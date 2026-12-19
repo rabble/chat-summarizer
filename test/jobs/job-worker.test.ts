@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'vitest';
 
 import { openDatabase, type GravediggerDatabase } from '../../src/db/database.js';
-import { enqueueJob } from '../../src/jobs/job-queue.js';
+import { enqueueJob, RetryLaterError } from '../../src/jobs/job-queue.js';
 import { drainDueJobs } from '../../src/jobs/job-worker.js';
 import { storeMessage } from '../../src/messages/message-store.js';
 import {
@@ -62,6 +62,19 @@ describe('job worker', () => {
       attempts: 1,
       last_error: 'Unsupported job kind: unknown_kind',
     });
+  });
+
+  test('keeps delivery queued through a long connection outage without exhausting its failure budget', async () => {
+    enqueueJob(database, { kind: 'build_digest', payload: {}, maxAttempts: 1 }, 0);
+    for (let minute = 0; minute < 20; minute += 1) {
+      await drainDueJobs(database, { now: () => minute * 60_000,
+        buildDigest: async () => { throw new RetryLaterError('WhatsApp connection unavailable'); } });
+      expect(database.prepare('SELECT status, attempts FROM jobs WHERE id = 1').get())
+        .toEqual({ status: 'pending', attempts: 0 });
+    }
+    const report = await drainDueJobs(database, { now: () => 20 * 60_000, buildDigest: async () => {} });
+    expect(report.completed).toBe(1);
+    expect(database.prepare('SELECT status FROM jobs WHERE id = 1').pluck().get()).toBe('completed');
   });
 
   test('stops between jobs when the worker is shutting down', async () => {

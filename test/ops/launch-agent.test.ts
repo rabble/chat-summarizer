@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { prepareServiceFiles, renderLaunchAgent, serviceLabel } from '../../ops/install-launch-agent.mjs';
+import { prepareServiceFiles, renderLaunchAgent, renderWatchdogAgent, serviceLabel } from '../../ops/install-launch-agent.mjs';
 
 describe('portable LaunchAgent configuration', () => {
   test('uses supplied runtime paths with a clean environment and normal priority', () => {
@@ -39,5 +39,13 @@ describe('portable LaunchAgent configuration', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test('installs an independent minute watchdog targeting the same service and clean environment', () => {
+    const xml = renderWatchdogAgent({ projectRoot: '/srv/community brief', nodePath: '/opt/node/bin/node', userHome: '/srv/operator' });
+    expect(xml).toContain('<key>StartInterval</key><integer>60</integer>');
+    expect(xml).toContain('/srv/community brief/ops/service-watchdog.mjs');
+    expect(xml).toContain(serviceLabel);
+    expect(xml).toContain('<string>-i</string>');
   });
 });
