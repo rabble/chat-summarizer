@@ -543,6 +543,34 @@ export async function startConnector(input: {
     });
   };
 
+  const withOpenSocket = async (send: (socket: WASocket) => Promise<void>): Promise<void> => {
+    const socket = await waitForOpenSocket();
+    let operationTimeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([send(socket), new Promise<void>((_resolve, reject) => {
+        operationTimeout = setTimeout(() => reject(Object.assign(new Error('WhatsApp operation timed out'),
+          { output: { statusCode: 408 } })), 60_000);
+      })]);
+    } catch (error) {
+      const status = disconnectStatusCode(error instanceof Error ? error : undefined);
+      const code = error !== null && typeof error === 'object' && 'code' in error ? error.code : undefined;
+      const transportFailure = (status !== null && [408, 428, 500, 503].includes(status)) ||
+        (typeof code === 'string' && /^(ECONNRESET|EPIPE|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH)$/.test(code));
+      if (stopped || !connected || socket !== currentSocket || transportFailure) {
+        if (!stopped && socket === currentSocket) {
+          const decision = handlers.handleConnectionUpdate({ connection: 'close', lastDisconnect: {
+            error: error instanceof Error ? error : new Error('WhatsApp transport failure'), date: new Date(),
+          } }, reconnectAttempt);
+          if (decision.action === 'reconnect') scheduleNextConnection(decision);
+        }
+        throw new RetryLaterError('WhatsApp connection interrupted during delivery');
+      }
+      throw error;
+    } finally {
+      if (operationTimeout !== undefined) clearTimeout(operationTimeout);
+    }
+  };
+
   void connect();
 
   return {
@@ -558,29 +586,30 @@ export async function startConnector(input: {
         2_500,
         groupJid,
       );
-      const socket = await waitForOpenSocket();
-      if (groupJid !== undefined) {
-        const group = await socket.groupMetadata(groupJid);
-        validateDigestGroup(group, groupJid,
-          [socket.user?.id, socket.user?.lid].filter((jid): jid is string => typeof jid === 'string'));
-        for (const delivery of deliveries) {
-          await socket.sendMessage(delivery.recipientJid, delivery.message);
+      await withOpenSocket(async (socket) => {
+        if (groupJid !== undefined) {
+          const group = await socket.groupMetadata(groupJid);
+          validateDigestGroup(group, groupJid,
+            [socket.user?.id, socket.user?.lid].filter((jid): jid is string => typeof jid === 'string'));
+          for (const delivery of deliveries) {
+            await socket.sendMessage(delivery.recipientJid, delivery.message);
+          }
+          logger.info({ groupJid, parts: deliveries.length }, 'delivered newsletter to summaries group');
+          return;
         }
-        logger.info({ groupJid, parts: deliveries.length }, 'delivered newsletter to summaries group');
-        return;
-      }
-      const recipientJid = deliveries[0]!.recipientJid;
-      const phoneNumber = recipientJid.slice(
-        0,
-        recipientJid.indexOf('@'),
-      );
-      const [registration] = (await socket.onWhatsApp(phoneNumber)) ?? [];
-      if (registration?.exists !== true) {
-        throw new Error('Configured digest recipient is not registered on WhatsApp');
-      }
-      for (const delivery of deliveries) {
-        await socket.sendMessage(registration.jid, delivery.message);
-      }
+        const recipientJid = deliveries[0]!.recipientJid;
+        const phoneNumber = recipientJid.slice(
+          0,
+          recipientJid.indexOf('@'),
+        );
+        const [registration] = (await socket.onWhatsApp(phoneNumber)) ?? [];
+        if (registration?.exists !== true) {
+          throw new Error('Configured digest recipient is not registered on WhatsApp');
+        }
+        for (const delivery of deliveries) {
+          await socket.sendMessage(registration.jid, delivery.message);
+        }
+      });
     },
     stop: async () => {
       if (stopped) {

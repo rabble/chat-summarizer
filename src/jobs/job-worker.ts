@@ -101,6 +101,8 @@ export function startJobWorker(input: {
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
   let running: Promise<void> = Promise.resolve();
+  let pumping = false;
+  let wakeRequested = false;
 
   const schedule = (delayMs: number): void => {
     if (stopped) return;
@@ -109,24 +111,32 @@ export function startJobWorker(input: {
     timer.unref();
   };
   const pump = (): void => {
-    if (stopped) return;
+    if (stopped || pumping) return;
+    pumping = true;
+    wakeRequested = false;
     timer = undefined;
+    recoverStaleJobs(input.database, Date.now() - 5 * 60_000);
     running = drainDueJobs(input.database, {
       maxJobs: 100,
       shouldContinue: () => !stopped,
       ...(input.buildDigest === undefined ? {} : { buildDigest: input.buildDigest }),
     }).then(
       (report) => {
+        pumping = false;
         if (report.claimed > 0) input.logger.info({ report }, 'processed background jobs');
-        schedule(report.reachedLimit ? 0 : (input.idlePollMs ?? 1_000));
+        schedule(wakeRequested || report.reachedLimit ? 0 : (input.idlePollMs ?? 1_000));
       },
       (error: unknown) => {
+        pumping = false;
         input.logger.error({ error: errorText(error) }, 'background worker failed');
         schedule(input.idlePollMs ?? 1_000);
       },
     );
   };
-  const wake = (): void => schedule(0);
+  const wake = (): void => {
+    if (pumping) { wakeRequested = true; return; }
+    schedule(0);
+  };
   wake();
 
   return {

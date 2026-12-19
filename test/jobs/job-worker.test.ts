@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import pino from 'pino';
 
 import { openDatabase, type GravediggerDatabase } from '../../src/db/database.js';
-import { enqueueJob, RetryLaterError } from '../../src/jobs/job-queue.js';
-import { drainDueJobs } from '../../src/jobs/job-worker.js';
+import { claimNextJob, enqueueJob, RetryLaterError } from '../../src/jobs/job-queue.js';
+import { drainDueJobs, startJobWorker } from '../../src/jobs/job-worker.js';
 import { storeMessage } from '../../src/messages/message-store.js';
 import {
   createTemporaryDatabase,
@@ -75,6 +76,40 @@ describe('job worker', () => {
     const report = await drainDueJobs(database, { now: () => 20 * 60_000, buildDigest: async () => {} });
     expect(report.completed).toBe(1);
     expect(database.prepare('SELECT status FROM jobs WHERE id = 1').pluck().get()).toBe('completed');
+  });
+
+  test('eventually reclaims a previous process job that was too young to recover at startup', async () => {
+    vi.useFakeTimers();
+    const earlier = Date.now() - 4 * 60_000;
+    enqueueJob(database, { kind: 'segment_window', payload: {
+      groupJid: '120363000000000000@g.us', messageExternalId: 'synthetic', timestampMs: 0,
+    } }, earlier);
+    claimNextJob(database, earlier);
+    const worker = startJobWorker({ database, logger: pino({ level: 'silent' }) });
+    try {
+      await vi.advanceTimersByTimeAsync(62_000);
+      expect(database.prepare('SELECT status FROM jobs WHERE id=1').pluck().get()).toBe('completed');
+    } finally { await worker.stop(); vi.useRealTimers(); }
+  });
+
+  test('waking a busy worker does not start a second drain or lose shutdown tracking', async () => {
+    vi.useFakeTimers();
+    enqueueJob(database, { kind: 'build_digest', payload: {} });
+    enqueueJob(database, { kind: 'build_digest', payload: {} });
+    const finishes: Array<() => void> = [];
+    const worker = startJobWorker({ database, logger: pino({ level: 'silent' }),
+      buildDigest: () => new Promise<void>(resolve => { finishes.push(resolve); }) });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      worker.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(database.prepare("SELECT count(*) FROM jobs WHERE status='running'").pluck().get()).toBe(1);
+    } finally {
+      const stopped = worker.stop();
+      for (const finish of finishes) finish();
+      await stopped;
+      vi.useRealTimers();
+    }
   });
 
   test('stops between jobs when the worker is shutting down', async () => {

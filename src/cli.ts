@@ -17,6 +17,7 @@ import {
   type RunningDigestScheduler,
 } from './digests/digest-scheduler.js';
 import { buildHealthReport } from './health/health-report.js';
+import { startProcessHeartbeat } from './health/process-heartbeat.js';
 import { startJobWorker } from './jobs/job-worker.js';
 import { purgePerson } from './privacy/purge-person.js';
 import { startConnector } from './whatsapp/connector.js';
@@ -35,7 +36,9 @@ export async function main(arguments_: string[] = process.argv): Promise<void> {
       const config = loadCliConfig();
       const database = openDatabase(config.databasePath);
       const logger = pino({ level: config.logLevel });
+      let stopProcessHeartbeat = (): void => {};
       try {
+        stopProcessHeartbeat = startProcessHeartbeat(database);
         const connector = await startConnector({ config, database, logger });
         const worker = startJobWorker({
           database,
@@ -83,6 +86,7 @@ export async function main(arguments_: string[] = process.argv): Promise<void> {
           }
           shuttingDown = true;
           logger.info({ signal }, 'shutting down Community Brief');
+          stopProcessHeartbeat();
           for (const scheduler of schedulers) scheduler.stop();
           const workerStopped = worker.stop();
           void Promise.all([workerStopped, connector.stop()]).then(
@@ -97,6 +101,7 @@ export async function main(arguments_: string[] = process.argv): Promise<void> {
         process.once('SIGINT', () => shutdown('SIGINT'));
         process.once('SIGTERM', () => shutdown('SIGTERM'));
       } catch (error) {
+        stopProcessHeartbeat();
         database.close();
         throw error;
       }

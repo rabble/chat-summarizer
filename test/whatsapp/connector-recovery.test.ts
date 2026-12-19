@@ -6,6 +6,8 @@ import { loadConfig } from '../../src/config.js';
 import { openDatabase, type GravediggerDatabase } from '../../src/db/database.js';
 import { loadAuthState } from '../../src/whatsapp/auth-state.js';
 import { startConnector, type RunningConnector } from '../../src/whatsapp/connector.js';
+import { enqueueJob } from '../../src/jobs/job-queue.js';
+import { drainDueJobs } from '../../src/jobs/job-worker.js';
 import { createTemporaryDatabase, type TemporaryDatabase } from '../support/temp-database.js';
 
 vi.mock('@whiskeysockets/baileys', async (original) => ({
@@ -18,7 +20,8 @@ describe('connector recovery at the socket boundary', () => {
   let temporary: TemporaryDatabase;
   let database: GravediggerDatabase;
   let connector: RunningConnector | undefined;
-  let sockets: Array<{ events: EventEmitter; auth: Parameters<typeof makeWASocket>[0]['auth']; ended: boolean; onEnd?: () => void }>;
+  let sockets: Array<{ events: EventEmitter; auth: Parameters<typeof makeWASocket>[0]['auth']; ended: boolean; onEnd?: () => void;
+    lookup?: () => Promise<Array<{ exists: boolean; jid: string }>> }>;
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     temporary = createTemporaryDatabase();
@@ -31,6 +34,8 @@ describe('connector recovery at the socket boundary', () => {
       return { ev: entry.events, ws: new EventEmitter(),
         end: () => { entry.ended = true; entry.onEnd?.(); entry.events.emit('connection.update', closed(428)); },
         groupFetchAllParticipating: async () => ({}),
+        onWhatsApp: async () => entry.lookup ? entry.lookup() : [{ exists: true, jid: '15550123456@s.whatsapp.net' }],
+        sendMessage: async () => ({ key: { id: 'synthetic' } }),
       } as unknown as WASocket;
     });
   });
@@ -63,11 +68,58 @@ describe('connector recovery at the socket boundary', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  test('shutdown defers a delivery already inside recipient lookup without consuming its last attempt', async () => {
+    const running = await start();
+    const socket = sockets[0]!;
+    socket.events.emit('connection.update', { connection: 'open' });
+    let rejectLookup: ((error: Error) => void) | undefined;
+    socket.lookup = () => new Promise((_resolve, reject) => { rejectLookup = reject; });
+    socket.onEnd = () => rejectLookup!(Object.assign(new Error('Connection Closed'), { output: { statusCode: 428 } }));
+    enqueueJob(database, { kind: 'build_digest', payload: {}, maxAttempts: 1 }, 0);
+    const work = drainDueJobs(database, { now: () => 0, buildDigest: () => running.deliverDigest('synthetic') });
+    await flush();
+    await Promise.all([running.stop(), work]);
+    expect(database.prepare('SELECT status,attempts FROM jobs WHERE id=1').get()).toEqual({ status: 'pending', attempts: 0 });
+  });
+
+  test('transport failure during delivery reconnects and completes the deferred job later', async () => {
+    const running = await start();
+    sockets[0]!.events.emit('connection.update', { connection: 'open' });
+    sockets[0]!.lookup = async () => { throw Object.assign(new Error('Connection Closed'), { output: { statusCode: 428 } }); };
+    enqueueJob(database, { kind: 'build_digest', payload: {}, maxAttempts: 1 }, 0);
+    await drainDueJobs(database, { now: () => 0, buildDigest: () => running.deliverDigest('synthetic') });
+    expect(database.prepare('SELECT status,attempts FROM jobs WHERE id=1').get()).toEqual({ status: 'pending', attempts: 0 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    sockets[1]!.events.emit('connection.update', { connection: 'open' });
+    await drainDueJobs(database, { now: () => 60_000, buildDigest: () => running.deliverDigest('synthetic') });
+    expect(database.prepare('SELECT status FROM jobs WHERE id=1').pluck().get()).toBe('completed');
+  });
+
+  test('an unregistered recipient remains an ordinary bounded configuration failure', async () => {
+    const running = await start();
+    sockets[0]!.events.emit('connection.update', { connection: 'open' });
+    sockets[0]!.lookup = async () => [];
+    enqueueJob(database, { kind: 'build_digest', payload: {}, maxAttempts: 1 }, 0);
+    await drainDueJobs(database, { now: () => 0, buildDigest: () => running.deliverDigest('synthetic') });
+    expect(database.prepare('SELECT status,attempts FROM jobs WHERE id=1').get()).toEqual({ status: 'dead', attempts: 1 });
+  });
+
   test('bounds delivery waiting while offline', async () => {
     const running = await start();
     const pending = expect(running.deliverDigest('synthetic newsletter')).rejects.toThrow(/timed out/i);
     await vi.advanceTimersByTimeAsync(60_001);
     await pending;
+  });
+
+  test('bounds a recipient lookup that never responds even while the socket appears connected', async () => {
+    const running = await start();
+    sockets[0]!.events.emit('connection.update', { connection: 'open' });
+    sockets[0]!.lookup = () => new Promise(() => {});
+    const pending = expect(running.deliverDigest('synthetic')).rejects.toThrow(/interrupted/i);
+    await vi.advanceTimersByTimeAsync(60_001);
+    await pending;
+    expect(state()).toBe('disconnected');
   });
 
   test('duplicate and stale close events cannot create competing connections', async () => {
@@ -94,7 +146,7 @@ describe('connector recovery at the socket boundary', () => {
     await saved.updateAndSave({ registered: true });
     first.events.emit('connection.update', closed(500));
     await vi.advanceTimersByTimeAsync(1_000);
-    await flush();
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
     expect(sockets).toHaveLength(2);
     expect(sockets[1]!.auth.creds).not.toBe(first.auth.creds);
     expect(sockets[1]!.auth.creds.registered).toBe(true);
@@ -118,7 +170,7 @@ describe('connector recovery at the socket boundary', () => {
     first.onEnd = () => { first.events.emit('creds.update', { registered: true }); };
     first.events.emit('connection.update', closed(500));
     await vi.advanceTimersByTimeAsync(1_000);
-    await flush();
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
     expect(sockets).toHaveLength(2);
     expect(sockets[1]!.auth.creds.registered).toBe(true);
     const persisted = await loadAuthState(join(temporary.directory, 'auth'));

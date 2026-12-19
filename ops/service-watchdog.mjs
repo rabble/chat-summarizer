@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 export function recoveryDecision(running, connection) {
   if (connection.requiresAction) return { restart: false, reason: 'operator-action-required' };
   if (!running) return { restart: true, reason: 'service-not-running' };
-  if (connection.status === 'connected' && connection.heartbeatAgeMs !== null && connection.heartbeatAgeMs >= 120_000) {
+  if (connection.heartbeatAgeMs !== null && connection.heartbeatAgeMs >= 120_000) {
     return { restart: true, reason: 'stale-heartbeat' };
   }
   return { restart: false, reason: connection.healthy ? 'healthy' : 'connector-retrying' };

@@ -11,7 +11,10 @@ describe('service watchdog recovery policy', () => {
   });
   test('leaves healthy processes and deliberate retry cooldowns alone', () => {
     expect(recoveryDecision(true, healthy).restart).toBe(false);
-    expect(recoveryDecision(true, { ...healthy, status: 'disconnected', healthy: false, heartbeatAgeMs: 900_000 }).restart).toBe(false);
+    expect(recoveryDecision(true, { ...healthy, status: 'disconnected', healthy: false }).restart).toBe(false);
+  });
+  test('recovers a stalled event loop while the connection is in an offline cooldown', () => {
+    expect(recoveryDecision(true, { ...healthy, status: 'disconnected', healthy: false, heartbeatAgeMs: 120_000 }).restart).toBe(true);
   });
   test('never restarts a revoked or replaced session into an authentication loop', () => {
     expect(recoveryDecision(false, { ...healthy, status: 'logged_out', healthy: false, requiresAction: true }).restart).toBe(false);

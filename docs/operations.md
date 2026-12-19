@@ -27,9 +27,11 @@ this is not an unattended system daemon that runs before FileVault unlock.
 
 It also installs `org.communitybrief.watchdog`, an independent check every 60
 seconds. It restarts an unexpectedly stopped service, including after a clean
-exit, or a running service whose connected heartbeat is at least two minutes old.
+exit, or a running service whose process heartbeat is at least two minutes old.
 It first requests graceful shutdown and allows 20 seconds before forcing a hung
-process to restart. It leaves active connection retries and revoked/replaced
+process to restart. The process heartbeat continues during offline cooldowns,
+independently of WhatsApp connection status, so a live retry and a hung event
+loop are distinguishable. It leaves active connection retries and revoked/replaced
 sessions alone. Watchdog decisions go to private `data/watchdog.*.log` files.
 Inspect its generated configuration with:
 
@@ -106,7 +108,11 @@ never deleted as an automatic repair.
 Waiting delivery jobs time out after 60 seconds and are deferred for a minute
 without spending their ordinary failure budget, so a prolonged WhatsApp outage
 does not permanently discard the cached edition. Provider, configuration, and
-other failures still use the normal bounded failure/dead-job path. Shutdown
+other failures still use the normal bounded failure/dead-job path. Recipient
+lookups, metadata requests and sends are also time-bound; interruption during
+those operations is deferred as a transport failure. Provider requests default
+to a 60-second timeout. The single job drain periodically reclaims five-minute
+stale leases after an unclean restart. Shutdown
 cancels connection waiters before waiting for the worker to stop.
 
 Explicit logout, forbidden access, multi-device mismatch, or a replaced connection
