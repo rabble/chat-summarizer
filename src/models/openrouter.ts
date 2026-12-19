@@ -10,6 +10,7 @@ type OpenRouterRequestInput = {
 type OpenRouterCompletionInput = OpenRouterRequestInput & {
   apiKey: string;
   endpoint?: string;
+  timeoutMs?: number;
 };
 
 function buildChatRequest(input: OpenRouterRequestInput) {
@@ -67,6 +68,7 @@ export async function completeOpenRouterText(
       : 'https://openrouter.ai/api/v1/chat/completions'),
     {
       method: 'POST',
+      signal: AbortSignal.timeout(input.timeoutMs ?? 60_000),
       headers: {
         ...(lunaroute
           ? { 'LUNAROUTE-API-KEY': input.apiKey }

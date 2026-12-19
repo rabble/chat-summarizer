@@ -10,6 +10,8 @@ import {
   claimNextJob,
   completeJob,
   failJob,
+  deferJob,
+  RetryLaterError,
   recoverStaleJobs,
   type ClaimedJob,
   type JsonValue,
@@ -71,7 +73,13 @@ export async function drainDueJobs(
       completeJob(database, job.id, now());
       report.completed += 1;
     } catch (error) {
-      const disposition = failJob(database, job.id, error, now());
+      let disposition: 'pending' | 'dead';
+      if (error instanceof RetryLaterError) {
+        deferJob(database, job.id, error, now());
+        disposition = 'pending';
+      } else {
+        disposition = failJob(database, job.id, error, now());
+      }
       report.failed += 1;
       if (disposition === 'dead') report.dead += 1;
     }
@@ -93,6 +101,8 @@ export function startJobWorker(input: {
   let stopped = false;
   let timer: NodeJS.Timeout | undefined;
   let running: Promise<void> = Promise.resolve();
+  let pumping = false;
+  let wakeRequested = false;
 
   const schedule = (delayMs: number): void => {
     if (stopped) return;
@@ -101,24 +111,32 @@ export function startJobWorker(input: {
     timer.unref();
   };
   const pump = (): void => {
-    if (stopped) return;
+    if (stopped || pumping) return;
+    pumping = true;
+    wakeRequested = false;
     timer = undefined;
+    recoverStaleJobs(input.database, Date.now() - 5 * 60_000);
     running = drainDueJobs(input.database, {
       maxJobs: 100,
       shouldContinue: () => !stopped,
       ...(input.buildDigest === undefined ? {} : { buildDigest: input.buildDigest }),
     }).then(
       (report) => {
+        pumping = false;
         if (report.claimed > 0) input.logger.info({ report }, 'processed background jobs');
-        schedule(report.reachedLimit ? 0 : (input.idlePollMs ?? 1_000));
+        schedule(wakeRequested || report.reachedLimit ? 0 : (input.idlePollMs ?? 1_000));
       },
       (error: unknown) => {
+        pumping = false;
         input.logger.error({ error: errorText(error) }, 'background worker failed');
         schedule(input.idlePollMs ?? 1_000);
       },
     );
   };
-  const wake = (): void => schedule(0);
+  const wake = (): void => {
+    if (pumping) { wakeRequested = true; return; }
+    schedule(0);
+  };
   wake();
 
   return {

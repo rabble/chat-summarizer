@@ -17,6 +17,25 @@ afterEach(async () => {
 });
 
 describe('OpenRouter boundary', () => {
+  test('times out a real provider connection whose response never arrives', async () => {
+    const server = createServer(() => {});
+    servers.push(server);
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected TCP address');
+    const request = completeOpenRouterText({ apiKey: 'synthetic', model: 'synthetic',
+      endpoint: `http://127.0.0.1:${address.port}/stalled`, system: 'synthetic', user: 'synthetic',
+      maxTokens: 10, timeoutMs: 250,
+    }).then(() => 'unexpected success', (error: unknown) => error);
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([request, new Promise(resolve => {
+      timer = setTimeout(() => resolve('request did not time out'), 1_000);
+    })]);
+    clearTimeout(timer);
+    server.closeAllConnections();
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toMatch(/abort|timeout/i);
+  });
   test('sends Lunaroute credentials and compatible parameters over a real HTTP connection', async () => {
     let headers: Record<string, string | string[] | undefined> = {};
     let body: Record<string, unknown> = {};

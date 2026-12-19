@@ -245,6 +245,39 @@ describe('connector event handlers', () => {
     );
   });
 
+  test('recovers a transient 503 followed by 500 using saved credentials', () => {
+    const handlers = createConnectorHandlers({ database, groupAllowlist: new Set([groupJid]), auth });
+    handlers.handleConnectionUpdate({ connection: 'open' }, 0, 100);
+    expect(handlers.handleConnectionUpdate(closedWithStatus(503), 0, 200)).toEqual({ action: 'reconnect', delayMs: 1_000 });
+    expect(handlers.handleConnectionUpdate(closedWithStatus(500), 1, 300)).toEqual({
+      action: 'reconnect', delayMs: 2_000, reloadAuth: true,
+    });
+    expect(database.prepare('SELECT status FROM connector_state').pluck().get()).toBe('disconnected');
+  });
+
+  test('cools down repeated ambiguous session errors without exiting or creating a tight loop', () => {
+    const handlers = createConnectorHandlers({ database, groupAllowlist: new Set([groupJid]), auth });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      handlers.handleConnectionUpdate({ connection: 'open' }, 0, attempt * 10_000);
+      expect(handlers.handleConnectionUpdate(closedWithStatus(500), 0, attempt * 10_000 + 100))
+        .toMatchObject({ action: 'reconnect', reloadAuth: true });
+    }
+    expect(handlers.handleConnectionUpdate(closedWithStatus(500), 0, 40_000)).toEqual({
+      action: 'reconnect', delayMs: 15 * 60_000, reloadAuth: true,
+    });
+    expect(database.prepare('SELECT status FROM connector_state').pluck().get()).toBe('disconnected');
+  });
+
+  test('restores the recovery budget after five minutes of stable connection', () => {
+    const handlers = createConnectorHandlers({ database, groupAllowlist: new Set([groupJid]), auth });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      handlers.handleConnectionUpdate(closedWithStatus(500), 0, attempt * 100);
+    }
+    handlers.handleConnectionUpdate({ connection: 'open' }, 0, 1_000);
+    expect(handlers.handleConnectionUpdate(closedWithStatus(500), 0, 301_001))
+      .toMatchObject({ action: 'reconnect', reloadAuth: true });
+  });
+
   test('persists credential updates to the real auth directory', async () => {
     const handlers = createConnectorHandlers({
       database,

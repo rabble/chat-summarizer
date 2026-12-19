@@ -3,6 +3,13 @@ import type { GravediggerDatabase } from '../db/database.js';
 export type HealthReport = {
   databasePath: string;
   lastMessageAt: number | null;
+  connection: {
+    status: string;
+    observedAt: number | null;
+    heartbeatAgeMs: number | null;
+    healthy: boolean;
+    requiresAction: boolean;
+  };
   openGap: { startedAt: number; cause: string } | null;
   jobs: {
     pending: number;
@@ -21,6 +28,10 @@ export function buildHealthReport(
   database: GravediggerDatabase,
   databasePath: string,
 ): HealthReport {
+  const connection = database.prepare(
+    'SELECT status, observed_at, last_heartbeat_at FROM connector_state WHERE singleton = 1',
+  ).get() as { status: string; observed_at: number; last_heartbeat_at: number | null } | undefined;
+  const heartbeatAgeMs = connection?.last_heartbeat_at == null ? null : Math.max(0, Date.now() - connection.last_heartbeat_at);
   const lastMessageAt = database
     .prepare('SELECT max(timestamp_ms) FROM messages')
     .pluck()
@@ -55,6 +66,13 @@ export function buildHealthReport(
   return {
     databasePath,
     lastMessageAt,
+    connection: {
+      status: connection?.status ?? 'unknown',
+      observedAt: connection?.observed_at ?? null,
+      heartbeatAgeMs,
+      healthy: connection?.status === 'connected' && heartbeatAgeMs !== null && heartbeatAgeMs < 90_000,
+      requiresAction: connection?.status === 'logged_out',
+    },
     openGap:
       gap === undefined ? null : { startedAt: gap.started_at, cause: gap.cause },
     jobs: {

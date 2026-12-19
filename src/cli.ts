@@ -17,6 +17,7 @@ import {
   type RunningDigestScheduler,
 } from './digests/digest-scheduler.js';
 import { buildHealthReport } from './health/health-report.js';
+import { startProcessHeartbeat } from './health/process-heartbeat.js';
 import { startJobWorker } from './jobs/job-worker.js';
 import { purgePerson } from './privacy/purge-person.js';
 import { startConnector } from './whatsapp/connector.js';
@@ -35,7 +36,9 @@ export async function main(arguments_: string[] = process.argv): Promise<void> {
       const config = loadCliConfig();
       const database = openDatabase(config.databasePath);
       const logger = pino({ level: config.logLevel });
+      let stopProcessHeartbeat = (): void => {};
       try {
+        stopProcessHeartbeat = startProcessHeartbeat(database);
         const connector = await startConnector({ config, database, logger });
         const worker = startJobWorker({
           database,
@@ -83,10 +86,10 @@ export async function main(arguments_: string[] = process.argv): Promise<void> {
           }
           shuttingDown = true;
           logger.info({ signal }, 'shutting down Community Brief');
+          stopProcessHeartbeat();
           for (const scheduler of schedulers) scheduler.stop();
-          void worker.stop().then(
-            () => connector.stop(),
-          ).then(
+          const workerStopped = worker.stop();
+          void Promise.all([workerStopped, connector.stop()]).then(
             () => database.close(),
             (error: unknown) => {
               logger.error({ error: safeError(error) }, 'shutdown failed');
@@ -98,6 +101,7 @@ export async function main(arguments_: string[] = process.argv): Promise<void> {
         process.once('SIGINT', () => shutdown('SIGINT'));
         process.once('SIGTERM', () => shutdown('SIGTERM'));
       } catch (error) {
+        stopProcessHeartbeat();
         database.close();
         throw error;
       }
@@ -107,14 +111,14 @@ export async function main(arguments_: string[] = process.argv): Promise<void> {
     .command('health')
     .description('show connector, queue, and ingestion health')
     .option('--json', 'emit machine-readable JSON')
-    .action((options: { json?: boolean }) => {
+    .option('--require-connected', 'exit nonzero without a fresh connected heartbeat')
+    .action((options: { json?: boolean; requireConnected?: boolean }) => {
       const config = loadCliConfig();
       const database = openDatabase(config.databasePath);
       try {
-        writeResult(
-          buildHealthReport(database, config.databasePath),
-          options.json === true,
-        );
+        const report = buildHealthReport(database, config.databasePath);
+        writeResult(report, options.json === true);
+        if (options.requireConnected && !report.connection.healthy) process.exitCode = 1;
       } finally {
         database.close();
       }

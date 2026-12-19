@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { recordConnected, recordDisconnected } from '../../src/gaps/gap-tracker.js';
 
 import { openDatabase } from '../../src/db/database.js';
 import {
@@ -57,6 +58,7 @@ describe('operator CLI', () => {
     expect(JSON.parse(result.stdout)).toEqual({
       databasePath: temporaryDatabase.path,
       lastMessageAt: 123,
+      connection: { status: 'unknown', observedAt: null, heartbeatAgeMs: null, healthy: false, requiresAction: false },
       openGap: { startedAt: 100, cause: 'connection_closed' },
       jobs: {
         pending: 1,
@@ -70,6 +72,19 @@ describe('operator CLI', () => {
       },
       unsupportedMessages: 1,
     });
+  });
+
+  test('strict connection health fails while offline and succeeds with a fresh heartbeat', () => {
+    const environment = configuredEnvironment(temporaryDatabase);
+    const database = openDatabase(temporaryDatabase.path);
+    recordConnected(database, Date.now());
+    recordDisconnected(database, Date.now(), 'test_disconnect');
+    expect(runCli(['health', '--json', '--require-connected'], environment).status).toBe(1);
+    recordConnected(database, Date.now());
+    const online = runCli(['health', '--json', '--require-connected'], environment);
+    expect(online.status).toBe(0);
+    expect(JSON.parse(online.stdout)).toMatchObject({ connection: { healthy: true } });
+    database.close();
   });
 
   test('purge-person exits nonzero for an unknown JID unless allow-missing is set', () => {

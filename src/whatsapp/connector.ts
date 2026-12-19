@@ -21,6 +21,7 @@ import {
 } from '../agent/question.js';
 import type { Config } from '../config.js';
 import type { GravediggerDatabase } from '../db/database.js';
+import { RetryLaterError } from '../jobs/job-queue.js';
 import { buildDigestDeliveries } from '../digests/delivery.js';
 import {
   recordConnected,
@@ -55,7 +56,7 @@ export type BatchReport = {
 
 export type ConnectionDecision =
   | { action: 'none' }
-  | { action: 'reconnect'; delayMs: number }
+  | { action: 'reconnect'; delayMs: number; reloadAuth?: true }
   | { action: 'stop'; reason: string };
 
 export type ConnectorHandlers = {
@@ -106,7 +107,7 @@ export function scheduleReconnect(
 
 export async function resolveWhatsAppWebVersion(
   fetchVersion: () => Promise<{ version: WAVersion }> = () =>
-    fetchLatestWaWebVersion({}),
+    fetchLatestWaWebVersion({ signal: AbortSignal.timeout(20_000) }),
 ): Promise<WAVersion> {
   return (await fetchVersion()).version;
 }
@@ -123,6 +124,8 @@ export function createConnectorHandlers(input: {
 }): ConnectorHandlers {
   let inboundChain: Promise<void> = Promise.resolve();
   let questionChain: Promise<void> = Promise.resolve();
+  let sessionRecoveryAttempts = 0;
+  let connectedSince: number | undefined;
 
   return {
     handleMessagesUpsert: (event, observedAt = Date.now()) => {
@@ -144,7 +147,16 @@ export function createConnectorHandlers(input: {
       update,
       reconnectAttempt = 0,
       observedAt = Date.now(),
-    ) => handleConnectionUpdate(input.database, update, reconnectAttempt, observedAt),
+    ) => {
+      if (update.connection === 'open') connectedSince ??= observedAt;
+      if (update.connection === 'close') {
+        if (connectedSince !== undefined && observedAt - connectedSince >= 5 * 60_000) sessionRecoveryAttempts = 0;
+        connectedSince = undefined;
+      }
+      const decision = handleConnectionUpdate(input.database, update, reconnectAttempt, observedAt, sessionRecoveryAttempts);
+      if (decision.action === 'reconnect' && decision.reloadAuth) sessionRecoveryAttempts = Math.min(3, sessionRecoveryAttempts + 1);
+      return decision;
+    },
     handleCredsUpdate: (update) => input.auth.updateAndSave(update),
     handleAuthorizedQuestions: (event, observedAt = Date.now()) => {
       if (input.agent === undefined) return Promise.resolve([]);
@@ -198,8 +210,7 @@ export async function startConnector(input: {
   installDependencyLogRedaction();
   const logger = input.logger ?? pino({ level: input.config.logLevel });
   const baileysLogger = pino({ level: 'silent' });
-  const auth = await loadAuthState(input.config.authDir);
-  const version = await resolveWhatsAppWebVersion();
+  let auth = await loadAuthState(input.config.authDir);
   const pairingQrPath = join(dirname(input.config.authDir), 'pairing-qr.png');
   const handlers = createConnectorHandlers({
     database: input.database,
@@ -221,29 +232,36 @@ export async function startConnector(input: {
   let currentSocket: WASocket | undefined;
   let reconnectTimer: NodeJS.Timeout | undefined;
   let heartbeatTimer: NodeJS.Timeout | undefined;
+  let connectionTimer: NodeJS.Timeout | undefined;
+  let generation = 0;
+  let credentialWrites = Promise.resolve();
   let reconnectAttempt = 0;
   let stopped = false;
   let connected = false;
   let profileRefreshInFlight = false;
-  const openWaiters = new Set<(socket: WASocket | undefined) => void>();
+  const openWaiters = new Set<(socket: WASocket | Error) => void>();
 
   const waitForOpenSocket = async (): Promise<WASocket> => {
     if (stopped) {
-      throw new Error('Cannot deliver a digest after the connector has stopped');
+      throw new RetryLaterError('Cannot deliver a digest after the connector has stopped');
     }
     if (connected && currentSocket !== undefined) {
       return currentSocket;
     }
-    const socket = await new Promise<WASocket | undefined>((resolve) => {
-      openWaiters.add(resolve);
+    const socket = await new Promise<WASocket | Error>((resolve) => {
+      const waiter = (result: WASocket | Error): void => {
+        clearTimeout(timer);
+        openWaiters.delete(waiter);
+        resolve(result);
+      };
+      const timer = setTimeout(() => waiter(new RetryLaterError('Timed out waiting for WhatsApp connection')), 60_000);
+      openWaiters.add(waiter);
     });
-    if (socket === undefined) {
-      throw new Error('Connector stopped before digest delivery');
-    }
+    if (socket instanceof Error) throw socket;
     return socket;
   };
 
-  const releaseOpenWaiters = (socket: WASocket | undefined): void => {
+  const releaseOpenWaiters = (socket: WASocket | Error): void => {
     for (const resolve of openWaiters) {
       resolve(socket);
     }
@@ -257,20 +275,75 @@ export async function startConnector(input: {
     }
   };
 
-  const connect = (): void => {
+  const clearConnectionTimer = (): void => {
+    if (connectionTimer !== undefined) clearTimeout(connectionTimer);
+    connectionTimer = undefined;
+  };
+
+  const scheduleNextConnection = (decision: Extract<ConnectionDecision, { action: 'reconnect' }>): void => {
+    generation += 1;
+    clearHeartbeat();
+    clearConnectionTimer();
+    if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+    const previous = currentSocket;
+    currentSocket = undefined;
+    connected = false;
+    previous?.end(undefined);
+    reconnectAttempt += 1;
+    reconnectTimer = scheduleReconnect(() => {
+      reconnectTimer = undefined;
+      void connect(decision.reloadAuth === true);
+    }, decision.delayMs);
+    logger.warn({ delayMs: decision.delayMs, attempt: reconnectAttempt,
+      reloadAuth: decision.reloadAuth === true }, 'WhatsApp connection closed; reconnect scheduled');
+  };
+
+  const connect = async (reloadAuth = false): Promise<void> => {
     if (stopped) {
       return;
     }
-
-    const socket = makeWASocket({
-      auth: auth.state,
-      version,
-      logger: baileysLogger,
-      browser: companionBrowser,
-      ...silentSocketOptions,
-      shouldSyncHistoryMessage,
-      getMessage: (key) => getStoredMessage(input.database, key),
-    });
+    const attempt = ++generation;
+    connectionTimer = setTimeout(() => {
+      if (stopped || attempt !== generation || connected) return;
+      const decision = handlers.handleConnectionUpdate({ connection: 'close' }, reconnectAttempt);
+      if (decision.action === 'reconnect') scheduleNextConnection(decision);
+    }, 30_000);
+    let socket: WASocket;
+    let socketAuth = auth;
+    try {
+      if (reloadAuth) {
+        // Closing a socket can produce a final credential update. Reload only
+        // after those writes have settled; never replace or delete the session.
+        while (true) {
+          const pending = credentialWrites;
+          await pending;
+          if (stopped || attempt !== generation) return;
+          const reloaded = await loadAuthState(input.config.authDir);
+          if (stopped || attempt !== generation) return;
+          if (pending !== credentialWrites) continue;
+          auth = reloaded;
+          break;
+        }
+      }
+      const version = await resolveWhatsAppWebVersion();
+      if (stopped || attempt !== generation) return;
+      socketAuth = auth;
+      socket = makeWASocket({
+        auth: socketAuth.state,
+        version,
+        logger: baileysLogger,
+        browser: companionBrowser,
+        ...silentSocketOptions,
+        shouldSyncHistoryMessage,
+        getMessage: (key) => getStoredMessage(input.database, key),
+      });
+    } catch (error) {
+      if (stopped || attempt !== generation) return;
+      logger.warn({ error: errorText(error) }, 'could not initialize WhatsApp connection');
+      const decision = handlers.handleConnectionUpdate({ connection: 'close' }, reconnectAttempt);
+      if (decision.action === 'reconnect') scheduleNextConnection(decision);
+      return;
+    }
     currentSocket = socket;
     socket.ws.on('upgrade', () => {
       logger.info('WhatsApp WebSocket upgrade accepted');
@@ -286,6 +359,7 @@ export async function startConnector(input: {
     const historyBackfill = new HistoryBackfillPlanner(input.config.groupJids);
     const requestHistory = async (requests: readonly HistoryRequest[]): Promise<void> => {
       for (const request of requests) {
+        if (stopped || currentSocket !== socket) return;
         await socket.fetchMessageHistory(
           request.count,
           request.key,
@@ -301,11 +375,13 @@ export async function startConnector(input: {
     };
 
     socket.ev.on('creds.update', (update) => {
-      void handlers.handleCredsUpdate(update).catch((error: unknown) => {
+      if (socketAuth !== auth) return;
+      credentialWrites = credentialWrites.then(() => socketAuth.updateAndSave(update)).catch((error: unknown) => {
         logger.error({ error: errorText(error) }, 'failed to persist WhatsApp auth state');
       });
     });
     socket.ev.on('messages.upsert', (event) => {
+      if (stopped || currentSocket !== socket) return;
       const backfillRequests = historyBackfill.startFromLive(event, Date.now());
       void handlers
         .handleMessagesUpsert(event)
@@ -320,12 +396,13 @@ export async function startConnector(input: {
         .handleAuthorizedQuestions(event)
         .then(async (replies) => {
           for (const reply of replies) {
+            const replySocket = await waitForOpenSocket();
             const deliveries = buildDigestDeliveries(
               input.config.digestRecipientJid,
               reply,
             );
             for (const delivery of deliveries) {
-              await socket.sendMessage(delivery.recipientJid, delivery.message);
+              await replySocket.sendMessage(delivery.recipientJid, delivery.message);
             }
           }
         })
@@ -334,6 +411,7 @@ export async function startConnector(input: {
         );
     });
     socket.ev.on('messaging-history.set', (event) => {
+      if (stopped || currentSocket !== socket) return;
       void handlers
         .handleHistorySet(event)
         .then(async (report) => {
@@ -353,13 +431,17 @@ export async function startConnector(input: {
         );
     });
     socket.ev.on('contacts.upsert', (contacts) => {
+      if (stopped || currentSocket !== socket) return;
       storeContactNames(input.database, contacts);
     });
     socket.ev.on('contacts.update', (contacts) => {
+      if (stopped || currentSocket !== socket) return;
       storeContactNames(input.database, contacts);
     });
     socket.ev.on('connection.update', (update) => {
+      if (stopped || currentSocket !== socket) return;
       if (update.qr !== undefined) {
+        clearConnectionTimer();
         qrcode.generate(update.qr, { small: true }, (code) => {
           process.stdout.write(`\nScan this QR in WhatsApp Linked Devices:\n${code}\n`);
         });
@@ -378,6 +460,7 @@ export async function startConnector(input: {
 
       const decision = handlers.handleConnectionUpdate(update, reconnectAttempt);
       if (update.connection === 'open') {
+        clearConnectionTimer();
         connected = true;
         releaseOpenWaiters(socket);
         reconnectAttempt = 0;
@@ -390,6 +473,7 @@ export async function startConnector(input: {
         logger.info('WhatsApp connection opened');
         void socket.groupFetchAllParticipating().then(
           (groups) => {
+            if (stopped || currentSocket !== socket) return;
             const storedSubjects = storeGroupSubjects(
               input.database,
               groups,
@@ -445,21 +529,49 @@ export async function startConnector(input: {
       }
 
       if (decision.action === 'reconnect') {
-        const attemptForNextConnection = reconnectAttempt + 1;
-        reconnectAttempt = attemptForNextConnection;
-        reconnectTimer = scheduleReconnect(connect, decision.delayMs);
-        logger.warn(
-          { delayMs: decision.delayMs, attempt: attemptForNextConnection },
-          'WhatsApp connection closed; reconnect scheduled',
-        );
+        scheduleNextConnection(decision);
       } else if (decision.action === 'stop') {
         stopped = true;
+        generation += 1;
+        clearConnectionTimer();
+        if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+        releaseOpenWaiters(new RetryLaterError(`WhatsApp session requires operator action: ${decision.reason}`));
+        currentSocket = undefined;
+        socket.end(undefined);
         logger.error({ reason: decision.reason }, 'WhatsApp session requires operator action');
       }
     });
   };
 
-  connect();
+  const withOpenSocket = async (send: (socket: WASocket) => Promise<void>): Promise<void> => {
+    const socket = await waitForOpenSocket();
+    let operationTimeout: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([send(socket), new Promise<void>((_resolve, reject) => {
+        operationTimeout = setTimeout(() => reject(Object.assign(new Error('WhatsApp operation timed out'),
+          { output: { statusCode: 408 } })), 60_000);
+      })]);
+    } catch (error) {
+      const status = disconnectStatusCode(error instanceof Error ? error : undefined);
+      const code = error !== null && typeof error === 'object' && 'code' in error ? error.code : undefined;
+      const transportFailure = (status !== null && [408, 428, 500, 503].includes(status)) ||
+        (typeof code === 'string' && /^(ECONNRESET|EPIPE|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH)$/.test(code));
+      if (stopped || !connected || socket !== currentSocket || transportFailure) {
+        if (!stopped && socket === currentSocket) {
+          const decision = handlers.handleConnectionUpdate({ connection: 'close', lastDisconnect: {
+            error: error instanceof Error ? error : new Error('WhatsApp transport failure'), date: new Date(),
+          } }, reconnectAttempt);
+          if (decision.action === 'reconnect') scheduleNextConnection(decision);
+        }
+        throw new RetryLaterError('WhatsApp connection interrupted during delivery');
+      }
+      throw error;
+    } finally {
+      if (operationTimeout !== undefined) clearTimeout(operationTimeout);
+    }
+  };
+
+  void connect();
 
   return {
     deliverDigest: async (markdown, privateRecipientJid) => {
@@ -474,43 +586,48 @@ export async function startConnector(input: {
         2_500,
         groupJid,
       );
-      const socket = await waitForOpenSocket();
-      if (groupJid !== undefined) {
-        const group = await socket.groupMetadata(groupJid);
-        validateDigestGroup(group, groupJid,
-          [socket.user?.id, socket.user?.lid].filter((jid): jid is string => typeof jid === 'string'));
-        for (const delivery of deliveries) {
-          await socket.sendMessage(delivery.recipientJid, delivery.message);
+      await withOpenSocket(async (socket) => {
+        if (groupJid !== undefined) {
+          const group = await socket.groupMetadata(groupJid);
+          validateDigestGroup(group, groupJid,
+            [socket.user?.id, socket.user?.lid].filter((jid): jid is string => typeof jid === 'string'));
+          for (const delivery of deliveries) {
+            await socket.sendMessage(delivery.recipientJid, delivery.message);
+          }
+          logger.info({ groupJid, parts: deliveries.length }, 'delivered newsletter to summaries group');
+          return;
         }
-        logger.info({ groupJid, parts: deliveries.length }, 'delivered newsletter to summaries group');
-        return;
-      }
-      const recipientJid = deliveries[0]!.recipientJid;
-      const phoneNumber = recipientJid.slice(
-        0,
-        recipientJid.indexOf('@'),
-      );
-      const [registration] = (await socket.onWhatsApp(phoneNumber)) ?? [];
-      if (registration?.exists !== true) {
-        throw new Error('Configured digest recipient is not registered on WhatsApp');
-      }
-      for (const delivery of deliveries) {
-        await socket.sendMessage(registration.jid, delivery.message);
-      }
+        const recipientJid = deliveries[0]!.recipientJid;
+        const phoneNumber = recipientJid.slice(
+          0,
+          recipientJid.indexOf('@'),
+        );
+        const [registration] = (await socket.onWhatsApp(phoneNumber)) ?? [];
+        if (registration?.exists !== true) {
+          throw new Error('Configured digest recipient is not registered on WhatsApp');
+        }
+        for (const delivery of deliveries) {
+          await socket.sendMessage(registration.jid, delivery.message);
+        }
+      });
     },
     stop: async () => {
       if (stopped) {
+        await credentialWrites;
         return;
       }
       recordDisconnected(input.database, Date.now(), 'operator_stop');
       stopped = true;
+      generation += 1;
       connected = false;
-      releaseOpenWaiters(undefined);
+      releaseOpenWaiters(new RetryLaterError('Connector stopped before digest delivery'));
       clearHeartbeat();
+      clearConnectionTimer();
       if (reconnectTimer !== undefined) {
         clearTimeout(reconnectTimer);
       }
       await currentSocket?.end(undefined);
+      await credentialWrites;
     },
   };
 }
@@ -577,6 +694,7 @@ function handleConnectionUpdate(
   update: Partial<ConnectionState>,
   reconnectAttempt: number,
   observedAt: number,
+  sessionRecoveryAttempts: number,
 ): ConnectionDecision {
   if (update.connection === 'open') {
     recordConnected(database, observedAt);
@@ -587,6 +705,12 @@ function handleConnectionUpdate(
   }
 
   const statusCode = disconnectStatusCode(update.lastDisconnect?.error);
+  if (statusCode === DisconnectReason.badSession) {
+    recordDisconnected(database, observedAt, 'session_recovery');
+    return { action: 'reconnect',
+      delayMs: sessionRecoveryAttempts < 3 ? Math.min(1_000 * 2 ** reconnectAttempt, 30_000) : 15 * 60_000,
+      reloadAuth: true };
+  }
   const terminalReason = terminalDisconnectReason(statusCode);
   if (terminalReason !== null) {
     recordDisconnected(database, observedAt, terminalReason);
@@ -669,8 +793,6 @@ function terminalDisconnectReason(statusCode: number | null): string | null {
   switch (statusCode) {
     case DisconnectReason.loggedOut:
       return 'logged_out';
-    case DisconnectReason.badSession:
-      return 'bad_session';
     case DisconnectReason.multideviceMismatch:
       return 'multidevice_mismatch';
     case DisconnectReason.forbidden:

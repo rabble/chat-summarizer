@@ -1,5 +1,7 @@
 import type { GravediggerDatabase } from '../db/database.js';
 
+export class RetryLaterError extends Error {}
+
 export type JsonValue =
   | null
   | boolean
@@ -159,6 +161,19 @@ export function failJob(
       .run(attempts, availableAt, errorText, observedAt, id);
     return 'pending';
   })();
+}
+
+export function deferJob(
+  database: GravediggerDatabase,
+  id: number,
+  error: RetryLaterError,
+  observedAt: number = Date.now(),
+): void {
+  const result = database.prepare(
+    `UPDATE jobs SET status = 'pending', available_at = ?, locked_at = NULL,
+       last_error = ?, updated_at = ? WHERE id = ? AND status = 'running'`,
+  ).run(observedAt + 60_000, error.message.slice(0, 2_000), observedAt, id);
+  if (result.changes !== 1) throw new Error(`Job ${id} is not running`);
 }
 
 export function recoverStaleJobs(

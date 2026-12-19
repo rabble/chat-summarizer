@@ -253,6 +253,12 @@ store credentials in the private `.env`, since it starts with a clean environmen
 Follow [operations.md](operations.md) for restarts, status, private logs, and backups.
 Run only one connector per auth directory.
 
+The macOS installer also adds a minute-by-minute watchdog to recover a stopped or
+stalled service. Before intentionally stopping the bot, unload the watchdog as
+described in [operations.md](operations.md). `health --json --require-connected`
+is the strict connectivity check; ordinary database access alone does not prove
+the bot is online.
+
 | Symptom | Check |
 | --- | --- |
 | No QR on restart | A saved session may already be linked. Look for the connection-open log and check Linked Devices on the phone. |
